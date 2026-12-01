@@ -84,10 +84,22 @@ View received emails:
 gotmail msg
 ```
 
+Inboxes are listed one page at a time (the server sets the page size). The listing says which page of how many total you are seeing; reach the rest with `--page`:
+
+```bash
+gotmail msg --page 2
+```
+
 Open a specific email in your browser:
 
 ```bash
 gotmail open 1
+```
+
+The number counts within the page `msg` listed, so an email beyond the first page needs the same `--page` value:
+
+```bash
+gotmail open 2 --page 3
 ```
 
 #### Data Management
@@ -125,10 +137,12 @@ gotmail export ./backup/folder --id a1b2c3d4e5
 | --------------------------- | ------------------------------------------------ | ---------------------------------------------- |
 | `new`                       | Create a new temporary email account             | `gotmail new`                                  |
 | `ls`                        | List all accounts                                | `gotmail ls`                                   |
-| `msg`                       | Fetch and list all emails                        | `gotmail msg`                                  |
+| `msg`                       | Fetch and list one page of emails                | `gotmail msg`                                  |
 | `msg --id <id>`             | Fetch emails for a specific account              | `gotmail msg --id a1b2c3d4e5`                  |
+| `msg --page <n>`            | Fetch the nth page of emails                     | `gotmail msg --page 2`                         |
 | `open <number>`             | Open specified email in browser                  | `gotmail open 1`                               |
 | `open <number> --id <id>`   | Open specified email for specific account        | `gotmail open 1 --id a1b2c3d4e5`               |
+| `open <number> --page <n>`  | Open an email counted within the nth page        | `gotmail open 2 --page 3`                      |
 | `show`                      | Display all accounts in JSON format              | `gotmail show`                                 |
 | `show --id <id>`            | Display specific account details                 | `gotmail show --id a1b2c3d4e5`                 |
 | `del`                       | Delete an account (interactive selection)        | `gotmail del`                                  |
@@ -139,6 +153,16 @@ gotmail export ./backup/folder --id a1b2c3d4e5
 | `help <command>`            | Show detailed help for specific command          | `gotmail help msg`                             |
 
 Colour in the output follows the [`NO_COLOR`](https://no-color.org) convention: any non-empty value turns it off, and an empty value — or a variable that is not set at all — leaves it on.
+
+## ⚙️ Configuration
+
+Behaviour can be adjusted per process with environment variables. Every one of them treats an explicitly empty value the same as unset — "no preference" — so `GOTMAIL_DATA=` falls back to the default path rather than trying to open a file named after an empty string.
+
+| Variable          | Default                | Purpose                                                            |
+| ----------------- | ---------------------- | ------------------------------------------------------------------ |
+| `GOTMAIL_DATA`    | `~/.gotmail.json`      | Location of the accounts file                                       |
+| `GOTMAIL_API_URL` | `https://api.mail.tm`  | mail.tm API base URL; a trailing slash is trimmed                   |
+| `NO_COLOR`        | (unset)                | Any non-empty value disables coloured output                        |
 
 ## 🔧 Development Guide
 
@@ -180,7 +204,7 @@ go test ./... -v
 
 This project uses the Mail.tm API to provide temporary email services:
 
-- **API Endpoint**: `https://api.mail.tm`
+- **API Endpoint**: `https://api.mail.tm`, overridable with `GOTMAIL_API_URL` (for a self-hosted instance, or to point the real client at a fake in tests)
 - **Feature Support**: Account creation, email retrieval, account deletion
 - **Data Format**: JSON
 - **Authentication**: Bearer Token
@@ -189,7 +213,7 @@ This project uses the Mail.tm API to provide temporary email services:
 
 Account data is stored in a local file:
 
-- **File Path**: `~/.gotmail.json`
+- **File Path**: `~/.gotmail.json` (override with `GOTMAIL_DATA`)
 - **Data Format**: JSON
 - **Contains**: Multiple accounts with ID, email address, password, authentication token
 - **Backward Compatibility**: Automatically converts old single-account file formats
@@ -208,7 +232,7 @@ Or export data for a specific account:
 gotmail export /path/to/backup/ --id a1b2c3d4e5
 ```
 
-The exported file will be an exact copy of the original account data file, preserving all account information and formatting.
+Both forms write a JSON file in the same shape GoTMail reads back, serialized from the stored accounts (`accounts.json` for all accounts, `account_<id>.json` for a single one). The last component of the destination may be created, but its parent directory has to already exist — for a relative path as strictly as for an absolute one — so a mistyped `./backup/2026/nov` is reported as a usage error (exit 2) before anything is written, rather than silently building the whole typo tree. This rule is the same whether or not `--id` is given.
 
 ### How Credentials Are Written
 
@@ -240,13 +264,15 @@ GoTMail now supports creating and managing multiple temporary email accounts (up
 3. **Account-Specific Operations**: Most commands support the `--id <account_id>` parameter to specify which account to operate on
 4. **Backward Compatibility**: For single-account scenarios, commands can still be used without the `--id` parameter
 
-Commands that operate on a single account — `msg`, `del` and `open` — prompt you to pick one when more than one account is stored; with a single account they use it automatically. `show` and `export` never prompt: `show` prints every account as JSON, and `export` exports them all.
+Commands that operate on a single account — `msg`, `del` and `open` — prompt you to pick one when more than one account is stored; with a single account they use it automatically. The prompt needs a terminal: when input is not interactive (piped runs, cron), pass `--id` explicitly and the command says so rather than failing with a confusing "account not found". `show` and `export` never prompt: `show` prints every account as JSON, and `export` exports them all.
 
 ## 🐛 Error Handling
 
 The project implements comprehensive error handling mechanisms:
 
 - **Network Errors**: Handle API connection failures
+- **Expired Tokens**: When the API rejects a stored JWT, GoTMail logs in again with the stored password, retries the call, and saves the fresh token
+- **Rate Limits and Server Blips**: `429` and `5xx` answers are retried up to twice with a short backoff; a broken connection is never retried, because the request may already have been processed
 - **File Operation Errors**: Handle data read/write failures
 - **Clipboard Errors**: Handle cross-platform clipboard operation failures
 - **API Response Errors**: Handle API error status returns

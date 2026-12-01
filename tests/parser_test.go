@@ -2,133 +2,16 @@ package utils_test
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ivaquero/gotmail/utils"
 )
 
-func TestParseAccountID(t *testing.T) {
-	fmt.Println("=== Test ParseAccountID function ===")
-
-	testCases := []struct {
-		name          string
-		args          []string
-		expectedID    string
-		expectedFound bool
-	}{
-		{
-			name:          "Valid account ID",
-			args:          []string{"msg", "--id", "abc123"},
-			expectedID:    "abc123",
-			expectedFound: true,
-		},
-		{
-			name:          "Valid account ID with more args",
-			args:          []string{"msg", "--id", "xyz789", "--other", "value"},
-			expectedID:    "xyz789",
-			expectedFound: true,
-		},
-		{
-			name:          "No account ID",
-			args:          []string{"msg", "--other", "value"},
-			expectedID:    "",
-			expectedFound: false,
-		},
-		{
-			name:          "Empty args",
-			args:          []string{},
-			expectedID:    "",
-			expectedFound: false,
-		},
-		{
-			name:          "--id at end without value",
-			args:          []string{"msg", "--id"},
-			expectedID:    "",
-			expectedFound: false,
-		},
-		{
-			name:          "--id in middle with flag as value",
-			args:          []string{"msg", "--id", "--other"},
-			expectedID:    "--other",
-			expectedFound: true,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			id, found := utils.ParseAccountID(tc.args)
-
-			if id != tc.expectedID {
-				t.Errorf("Expected ID '%s', got '%s'", tc.expectedID, id)
-			}
-
-			if found != tc.expectedFound {
-				t.Errorf("Expected found=%v, got %v", tc.expectedFound, found)
-			}
-		})
-	}
-
-	fmt.Println("ParseAccountID test passed!")
-}
-
-func TestParseEmailID(t *testing.T) {
-	fmt.Println("=== Test ParseEmailID function ===")
-
-	testCases := []struct {
-		name          string
-		args          []string
-		expectedID    string
-		expectedFound bool
-	}{
-		{
-			name:          "Valid email ID",
-			args:          []string{"open", "--email", "email123"},
-			expectedID:    "email123",
-			expectedFound: true,
-		},
-		{
-			name:          "Valid email ID with more args",
-			args:          []string{"open", "--email", "email456", "--other", "value"},
-			expectedID:    "email456",
-			expectedFound: true,
-		},
-		{
-			name:          "No email ID",
-			args:          []string{"open", "--other", "value"},
-			expectedID:    "",
-			expectedFound: false,
-		},
-		{
-			name:          "Empty args",
-			args:          []string{},
-			expectedID:    "",
-			expectedFound: false,
-		},
-		{
-			name:          "--email at end without value",
-			args:          []string{"open", "--email"},
-			expectedID:    "",
-			expectedFound: false,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			id, found := utils.ParseEmailID(tc.args)
-
-			if id != tc.expectedID {
-				t.Errorf("Expected ID '%s', got '%s'", tc.expectedID, id)
-			}
-
-			if found != tc.expectedFound {
-				t.Errorf("Expected found=%v, got %v", tc.expectedFound, found)
-			}
-		})
-	}
-
-	fmt.Println("ParseEmailID test passed!")
-}
+// ParseAccountID and ParseEmailID lost their tests when the functions went
+// away: main.go's splitArgs is the only flag parser, and it is covered by
+// TestSplitArgs in the main package.
 
 func TestFormatAccountList(t *testing.T) {
 	fmt.Println("=== Test FormatAccountList function ===")
@@ -167,7 +50,7 @@ func TestFormatAccountList(t *testing.T) {
 	}
 
 	for _, part := range expectedParts {
-		if !contains(result, part) {
+		if !strings.Contains(result, part) {
 			t.Errorf("Formatted account list missing expected part: %s", part)
 		}
 	}
@@ -175,7 +58,24 @@ func TestFormatAccountList(t *testing.T) {
 	fmt.Println("FormatAccountList test passed!")
 }
 
-// Helper function to check if string contains substring
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr || len(s) > 0 && (s[:len(substr)] == substr || contains(s[1:], substr)))
+// TestFormatAccountListIsDeterministic pins the sorted output. The map
+// iteration order used to shuffle the same store differently on every run,
+// which made the "Enter account ID" prompt hard to compare against docs or
+// screenshots.
+func TestFormatAccountListIsDeterministic(t *testing.T) {
+	accounts := map[string]*utils.Account{
+		"zebra":  {ID: "zebra", Address: "z@example.com", CreatedAt: time.Now()},
+		"alpha":  {ID: "alpha", Address: "a@example.com", CreatedAt: time.Now()},
+		"middle": {ID: "middle", Address: "m@example.com", CreatedAt: time.Now()},
+	}
+
+	for i := 0; i < 20; i++ {
+		result := utils.FormatAccountList(accounts)
+		ai := strings.Index(result, "alpha")
+		mi := strings.Index(result, "middle")
+		zi := strings.Index(result, "zebra")
+		if !(ai >= 0 && ai < mi && mi < zi) {
+			t.Fatalf("run %d: expected alpha < middle < zebra in order, got:\n%s", i, result)
+		}
+	}
 }

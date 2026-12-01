@@ -3,10 +3,12 @@ package utils
 import (
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -51,7 +53,14 @@ type Message struct {
 // MessageResponse API message response
 type MessageResponse struct {
 	HydraMember []Message `json:"hydra:member"`
+	TotalItems  int       `json:"hydra:totalItems"`
 }
+
+// errNoAccounts is returned when the local store holds no accounts at all.
+// It is a sentinel because the same empty store is a legitimate quiet answer
+// to a query (msg without --id) and a hard failure to an operation (del,
+// export): callers branch on the identity, not on the message text.
+var errNoAccounts = errors.New("no accounts found")
 
 // EmailDetail email detail data structure
 type EmailDetail struct {
@@ -92,9 +101,23 @@ func (db *Database) Read() error {
 		if err := json.Unmarshal(data, &singleAccount); err != nil {
 			return fmt.Errorf("failed to unmarshal accounts data: %w", err)
 		}
+		if singleAccount.ID == "" {
+			return fmt.Errorf("accounts file is malformed: legacy single-account record without an id")
+		}
 		// Convert single account to map format
 		db.accounts = map[string]*Account{singleAccount.ID: &singleAccount}
 		return nil
+	}
+
+	// A `null` value in the file decodes to a nil *Account, and an empty key
+	// addresses nothing real. Both used to flow straight through to the first
+	// dereference — SelectAccount handing back the nil as a "selection" made
+	// account.Token panic mid-command. The store is user-editable (dotfile
+	// managers, hand fixes), so drop junk entries instead of trusting it.
+	for id, account := range accounts {
+		if account == nil || id == "" {
+			delete(accounts, id)
+		}
 	}
 
 	db.accounts = accounts
@@ -299,14 +322,6 @@ func (db *Database) GetAccount(accountID string) *Account {
 	return db.accounts[accountID]
 }
 
-// SetAccount sets specific account data
-func (db *Database) SetAccount(accountID string, data *Account) {
-	if db.accounts == nil {
-		db.accounts = make(map[string]*Account)
-	}
-	db.accounts[accountID] = data
-}
-
 // AddAccount adds new account
 func (db *Database) AddAccount(data *Account) error {
 	if db.accounts == nil {
@@ -341,15 +356,6 @@ func (db *Database) GetAllAccountIDs() []string {
 		ids = append(ids, id)
 	}
 	return ids
-}
-
-// DeleteData deletes accounts data file
-func (db *Database) DeleteData() error {
-	if err := os.Remove(db.dataPath); err != nil {
-		return fmt.Errorf("failed to delete accounts file: %w", err)
-	}
-	db.accounts = make(map[string]*Account)
-	return nil
 }
 
 // GenerateRandomString generates a random string drawn from [a-z0-9].
@@ -391,8 +397,38 @@ func NewSpinner(message string) *Spinner {
 	}
 }
 
-// Start starts loading animation
+// stdoutIsTerminal reports whether stdout is an interactive terminal.
+//
+// The spinner and its line-erase sequences exist to animate one line in a
+// terminal; when output is redirected to a file or a pipe there is no line to
+// animate, and the control bytes would corrupt the captured output (our own
+// QA captures show the braille frames written straight into .out files).
+// ModeCharDevice is the standard-library way to tell the two apart without a
+// third-party isatty dependency.
+func stdoutIsTerminal() bool {
+	info, err := os.Stdout.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+// eraseSpinnerLine wipes the line the spinner drew.
+//
+// On a non-interactive stdout the spinner never drew anything (Start stays
+// silent), so there is nothing to erase and the escape would just land in the
+// redirected output. Only colour is NO_COLOR's business; this is the
+// "non-interactive output mode" question colorEnabled deferred.
+func eraseSpinnerLine() {
+	if stdoutIsTerminal() {
+		fmt.Print("\r\033[K")
+	}
+}
+
+// Start starts loading animation, or does nothing when stdout is not a
+// terminal — see stdoutIsTerminal.
 func (s *Spinner) Start() {
+	if !stdoutIsTerminal() {
+		return
+	}
+
 	go func() {
 		chars := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 		i := 0
@@ -467,29 +503,11 @@ func (c Color) Underline(text string) string {
 	return c.wrap("4", text)
 }
 
-// Helper functions for multi-account management
-
-// ParseAccountID parses account ID from command arguments
-func ParseAccountID(args []string) (string, bool) {
-	for i, arg := range args {
-		if arg == "--id" && i+1 < len(args) {
-			return args[i+1], true
-		}
-	}
-	return "", false
-}
-
-// ParseEmailID parses email ID from command arguments
-func ParseEmailID(args []string) (string, bool) {
-	for i, arg := range args {
-		if arg == "--email" && i+1 < len(args) {
-			return args[i+1], true
-		}
-	}
-	return "", false
-}
-
-// FormatAccountList formats account list for display
+// FormatAccountList formats account list for display.
+//
+// IDs are sorted because map iteration order is random, and a list that
+// reorders itself between runs makes the "Enter account ID" prompt needlessly
+// hard to answer.
 func FormatAccountList(accounts map[string]*Account) string {
 	if len(accounts) == 0 {
 		return "No accounts found"
@@ -499,7 +517,14 @@ func FormatAccountList(accounts map[string]*Account) string {
 	color := &Color{}
 	result.WriteString("Available accounts:\n")
 
-	for id, account := range accounts {
+	ids := make([]string, 0, len(accounts))
+	for id := range accounts {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	for _, id := range ids {
+		account := accounts[id]
 		result.WriteString(fmt.Sprintf("  %s %s (created: %s)\n",
 			color.Green(id),
 			color.Underline(account.Address),
@@ -509,16 +534,22 @@ func FormatAccountList(accounts map[string]*Account) string {
 	return result.String()
 }
 
-// SelectAccount prompts user to select an account if no ID provided
-func SelectAccount(accounts map[string]*Account) (*Account, error) {
+// SelectAccount prompts the user to choose an account and returns the chosen
+// key together with its record.
+//
+// The key comes back because callers that delete or rewrite an entry address
+// it by key; finding it by scanning the map for the returned pointer was a
+// step that silently disagreed whenever a hand-edited file's key did not
+// match the record's id field.
+func SelectAccount(accounts map[string]*Account) (string, *Account, error) {
 	if len(accounts) == 0 {
-		return nil, fmt.Errorf("no accounts found")
+		return "", nil, errNoAccounts
 	}
 
 	if len(accounts) == 1 {
 		// Auto-select if only one account
-		for _, account := range accounts {
-			return account, nil
+		for id, account := range accounts {
+			return id, account, nil
 		}
 	}
 
@@ -527,13 +558,18 @@ func SelectAccount(accounts map[string]*Account) (*Account, error) {
 	fmt.Print("Enter account ID: ")
 
 	var selectedID string
-	fmt.Scanln(&selectedID)
+	if _, err := fmt.Scanln(&selectedID); err != nil {
+		// Scanln fails on empty input and at EOF. Swallowing the error used to
+		// report "account with ID  not found" (note the double space) when the
+		// real problem was that stdin was not a terminal at all.
+		return "", nil, fmt.Errorf("no account selected — interactive input unavailable, pass --id <account-id>: %w", err)
+	}
 	selectedID = strings.TrimSpace(selectedID)
 
 	account, exists := accounts[selectedID]
 	if !exists {
-		return nil, fmt.Errorf("account with ID %s not found", selectedID)
+		return "", nil, fmt.Errorf("account with ID %s not found", selectedID)
 	}
 
-	return account, nil
+	return selectedID, account, nil
 }

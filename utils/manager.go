@@ -3,6 +3,7 @@ package utils
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,11 +15,51 @@ import (
 	"time"
 )
 
+// apiBaseURL names the default mail.tm deployment. GOTMAIL_API_URL overrides
+// it per process (see resolveAPIBase), which serves the two cases hardcoding
+// seven URL copies once could not: self-hosted deployments, and integration
+// tests that must point the real client at an httptest server instead of the
+// live API.
+const apiBaseURL = "https://api.mail.tm"
+
+// apiURLEnv names the API-base override variable.
+const apiURLEnv = "GOTMAIL_API_URL"
+
+// resolveAPIBase reads the override env var once per manager. A trailing
+// slash is trimmed so URL joins never produce a //path segment the API would
+// 404 on. Like GOTMAIL_DATA, an explicitly empty value counts as "no
+// preference".
+func resolveAPIBase() string {
+	if u := strings.TrimSpace(os.Getenv(apiURLEnv)); u != "" {
+		return strings.TrimRight(u, "/")
+	}
+	return apiBaseURL
+}
+
+const (
+	// maxHTTPRetries is the number of *extra* attempts after the first when
+	// the API answers 429 or 5xx. Those statuses are the server saying "not
+	// now" about a request it did not process, so repeating one cannot
+	// duplicate its effect. Transport errors are deliberately not retried:
+	// the request may have landed before the connection broke, and a retried
+	// POST /accounts could then double-create.
+	maxHTTPRetries = 2
+	retryBaseDelay = 250 * time.Millisecond
+)
+
 // MailManager mail manager
 type MailManager struct {
 	db     *Database
 	client *http.Client
 	color  *Color
+
+	// baseURL is the API deployment this manager talks to; empty means the
+	// default, enforced by apiBase.
+	baseURL string
+
+	// sleep backs off between transient retries. It is a field so tests can
+	// watch the schedule without waiting through it; nil means time.Sleep.
+	sleep func(time.Duration)
 }
 
 // NewMailManager creates new mail manager
@@ -28,9 +69,140 @@ func NewMailManager(dataPath string) *MailManager {
 		client: &http.Client{
 			Timeout: 30 * time.Second,
 		},
-		color: &Color{},
+		color:   &Color{},
+		baseURL: resolveAPIBase(),
 	}
 }
+
+// apiBase resolves the base URL defensively: test fixtures build MailManager
+// literals with a zero baseURL and must keep hitting the default constant.
+func (m *MailManager) apiBase() string {
+	if m.baseURL != "" {
+		return m.baseURL
+	}
+	return apiBaseURL
+}
+
+func (m *MailManager) pause(d time.Duration) {
+	if m.sleep != nil {
+		m.sleep(d)
+		return
+	}
+	time.Sleep(d)
+}
+
+func isTransientStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
+}
+
+// doWithTransientRetry runs newRequest, backing off between attempts on 429
+// and 5xx responses. newRequest is called once per attempt so each request
+// carries a fresh body reader — a retried request must not reuse the buffer a
+// previous attempt consumed.
+func (m *MailManager) doWithTransientRetry(newRequest func() (*http.Request, error)) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		req, err := newRequest()
+		if err != nil {
+			return nil, err
+		}
+
+		resp, err := m.client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if !isTransientStatus(resp.StatusCode) || attempt >= maxHTTPRetries {
+			return resp, nil
+		}
+
+		resp.Body.Close()
+		m.pause(time.Duration(1<<attempt) * retryBaseDelay)
+	}
+}
+
+// refreshToken logs the account in again with its stored password and persists
+// the new JWT. The password has to be in the store for this to work, and it
+// is: gotmail holds plaintext credentials by design for disposable accounts.
+func (m *MailManager) refreshToken(account *Account) error {
+	token, err := m.getToken(account.Address, account.Password)
+	if err != nil {
+		return err
+	}
+	account.Token.Token = token
+	return m.db.Write()
+}
+
+// authorizedRequest performs an authenticated request for account.
+//
+// A 401 means the stored JWT expired. Since the password is on disk, the
+// honest behaviour is to log in again and retry once, persisting the fresh
+// token so the next run does not repeat the dance. If the refresh itself
+// fails, the request is re-issued with the old token anyway — not to succeed,
+// but so the caller still reports the API's own explanation of the 401 rather
+// than only the refresh error.
+func (m *MailManager) authorizedRequest(method, url string, account *Account) (*http.Response, error) {
+	newRequest := func(token string) (*http.Request, error) {
+		req, err := http.NewRequest(method, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		return req, nil
+	}
+
+	resp, err := m.doWithTransientRetry(func() (*http.Request, error) { return newRequest(account.Token.Token) })
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusUnauthorized {
+		return resp, nil
+	}
+	resp.Body.Close()
+
+	refreshErr := m.refreshToken(account)
+	if refreshErr != nil {
+		resp, err = m.doWithTransientRetry(func() (*http.Request, error) { return newRequest(account.Token.Token) })
+		if err != nil {
+			return nil, fmt.Errorf("token refresh failed: %v; original request: %w", refreshErr, err)
+		}
+		return resp, nil
+	}
+
+	return m.doWithTransientRetry(func() (*http.Request, error) { return newRequest(account.Token.Token) })
+}
+
+// resolveAccount returns the key and record of the account a command should
+// operate on: the named one when accountID is given, an interactively chosen
+// one otherwise.
+//
+// Every account-addressing command used to carry its own copy of this logic
+// plus its own fetch/open/delete body; three near-identical twins drifted
+// apart, and a bug fixed in one twin (the random-map-iteration account pick)
+// demonstrably stayed alive in the other for a release. Single implementations
+// from here on.
+func (m *MailManager) resolveAccount(accountID string) (string, *Account, error) {
+	if err := m.db.Read(); err != nil {
+		return "", nil, fmt.Errorf("failed to read database: %w", err)
+	}
+
+	if accountID != "" {
+		if account := m.db.GetAccount(accountID); account != nil {
+			return accountID, account, nil
+		}
+		return "", nil, fmt.Errorf("account with ID %s not found", accountID)
+	}
+
+	// Taking the first value a map iteration yields is taking one at random,
+	// which used to send requests to an arbitrary account. Selection also
+	// runs before any spinner starts, so the prompt is not overwritten by the
+	// animation.
+	return SelectAccount(m.db.GetData())
+}
+
+// maxAccounts bounds how many accounts one user store holds. It is a
+// property of the command, so it lives with the command, and the CLI reports
+// hitting it as a failure (exit 1) rather than printing a warning and
+// claiming success.
+const maxAccounts = 10
 
 // CreateAccount creates new account
 func (m *MailManager) CreateAccount() error {
@@ -43,11 +215,10 @@ func (m *MailManager) CreateAccount() error {
 		return fmt.Errorf("failed to read database: %w", err)
 	}
 
-	// Check if maximum accounts limit reached (optional, can be adjusted)
+	// Check if maximum accounts limit reached
 	accounts := m.db.GetData()
-	if len(accounts) >= 10 {
-		fmt.Printf("%s\n", m.color.Red("Maximum 10 accounts allowed"))
-		return nil
+	if len(accounts) >= maxAccounts {
+		return fmt.Errorf("maximum %d accounts allowed", maxAccounts)
 	}
 
 	// Get available domain
@@ -106,7 +277,36 @@ func (m *MailManager) CreateAccount() error {
 	return nil
 }
 
-// ExportAccount exports account data to specified folder
+// exportAccounts is the single write path behind both export variants.
+//
+// The whole-store variant used to copy the raw bytes of ~/.gotmail.json while
+// the by-id variant re-serialized a parsed account, so the same command could
+// emit two different shapes (legacy single-object files included). Both now
+// serialize from memory: one contract, and it round-trips through Read.
+func (m *MailManager) exportAccounts(exportFolder, fileName string, accounts map[string]*Account) error {
+	// Ensure export directory exists. The export holds plaintext credentials,
+	// so a directory this program creates defaults to owner-only too.
+	if err := os.MkdirAll(exportFolder, 0700); err != nil {
+		return fmt.Errorf("failed to create export directory: %w", err)
+	}
+
+	exportData, err := json.MarshalIndent(accounts, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal account data: %w", err)
+	}
+
+	exportPath := filepath.Join(exportFolder, fileName)
+	if err := writeFilePrivate(exportPath, exportData, false); err != nil {
+		return fmt.Errorf("failed to write export file: %w", err)
+	}
+
+	fmt.Printf("Account data exported to: %s\n", exportPath)
+	return nil
+}
+
+// ExportAccount exports all stored accounts to the given folder. An empty
+// store fails (exit 1): export is an operation, and producing nothing is not
+// the result the user asked for.
 func (m *MailManager) ExportAccount(exportFolder string) error {
 	if err := m.db.Read(); err != nil {
 		return fmt.Errorf("failed to read database: %w", err)
@@ -114,30 +314,10 @@ func (m *MailManager) ExportAccount(exportFolder string) error {
 
 	accounts := m.db.GetData()
 	if len(accounts) == 0 {
-		return fmt.Errorf("no accounts found")
+		return errNoAccounts
 	}
 
-	// Ensure export directory exists. The export holds plaintext credentials,
-	// so a directory this program creates defaults to owner-only too.
-	if err := os.MkdirAll(exportFolder, 0700); err != nil {
-		return fmt.Errorf("failed to create export directory: %w", err)
-	}
-
-	exportPath := filepath.Join(exportFolder, "accounts.json")
-
-	// Read the original account file
-	originalData, err := os.ReadFile(m.db.dataPath)
-	if err != nil {
-		return fmt.Errorf("failed to read original account file: %w", err)
-	}
-
-	// Write to export path
-	if err := writeFilePrivate(exportPath, originalData, false); err != nil {
-		return fmt.Errorf("failed to write export file: %w", err)
-	}
-
-	fmt.Printf("Account data exported to: %s\n", exportPath)
-	return nil
+	return m.exportAccounts(exportFolder, "accounts.json", accounts)
 }
 
 // ExportAccountByID exports specific account data to specified path
@@ -151,28 +331,7 @@ func (m *MailManager) ExportAccountByID(accountID string, exportFolder string) e
 		return fmt.Errorf("account with ID %s not found", accountID)
 	}
 
-	// Ensure export directory exists. The export holds plaintext credentials,
-	// so a directory this program creates defaults to owner-only too.
-	if err := os.MkdirAll(exportFolder, 0700); err != nil {
-		return fmt.Errorf("failed to create export directory: %w", err)
-	}
-
-	exportPath := filepath.Join(exportFolder, fmt.Sprintf("account_%s.json", accountID))
-
-	// Create single account data for export
-	singleAccountData := map[string]*Account{accountID: account}
-	exportData, err := json.MarshalIndent(singleAccountData, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to marshal account data: %w", err)
-	}
-
-	// Write to export path
-	if err := writeFilePrivate(exportPath, exportData, false); err != nil {
-		return fmt.Errorf("failed to write export file: %w", err)
-	}
-
-	fmt.Printf("Account %s exported to: %s\n", accountID, exportPath)
-	return nil
+	return m.exportAccounts(exportFolder, fmt.Sprintf("account_%s.json", accountID), map[string]*Account{accountID: account})
 }
 
 // GetAllAccountsJSON returns all accounts data as JSON string
@@ -211,31 +370,60 @@ func (m *MailManager) ListAccounts() error {
 	return nil
 }
 
-// FetchMessagesByAccountID fetches messages for specific account
-func (m *MailManager) FetchMessagesByAccountID(accountID string) ([]Message, error) {
-	spinner := NewSpinner("fetching messages...")
+// FetchMessages fetches one page of email messages for an interactively
+// selected account when --id is not given.
+//
+// A quiet (nil, nil) return is deliberate for the empty cases: "no accounts"
+// and "no messages" are queries that legitimately come back empty, and the
+// CLI contract reserves a non-nil error — hence exit 1 — for operations that
+// were attempted and failed. Creating an account that the cap rejects is the
+// opposite case and does return an error.
+func (m *MailManager) FetchMessages(page int) ([]Message, error) {
+	return m.fetchMessages("", page)
+}
+
+// FetchMessagesByAccountID fetches one page of messages for specific account.
+// Unlike the interactive form, an account that does not exist is a hard
+// error: the user named it, so silence would read as success on the wrong
+// mailbox.
+func (m *MailManager) FetchMessagesByAccountID(accountID string, page int) ([]Message, error) {
+	return m.fetchMessages(accountID, page)
+}
+
+func (m *MailManager) fetchMessages(accountID string, page int) ([]Message, error) {
+	_, account, err := m.resolveAccount(accountID)
+	if err != nil {
+		if accountID == "" && errors.Is(err, errNoAccounts) {
+			fmt.Printf("%s\n", m.color.Red("No accounts found"))
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	spinner := NewSpinner("fetching...")
 	spinner.Start()
 	defer spinner.Stop()
 
-	if err := m.db.Read(); err != nil {
-		return nil, fmt.Errorf("failed to read database: %w", err)
-	}
-
-	account := m.db.GetAccount(accountID)
-	if account == nil {
-		return nil, fmt.Errorf("account with ID %s not found", accountID)
-	}
-
-	messages, err := m.fetchMessagesAPI(account.Token.Token)
+	messages, total, err := m.fetchMessagesAPI(account, page)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch messages: %w", err)
 	}
 
 	if len(messages) == 0 {
-		// \033[K erases the spinner's line rather than colouring anything, so it
-		// is not gated by NO_COLOR. See colorEnabled.
-		fmt.Printf("\r\033[K%s\n", m.color.Red("No Emails"))
+		eraseSpinnerLine()
+		if total > 0 {
+			// An empty page inside a non-empty inbox is a paging result, not
+			// an empty mailbox; saying "No Emails" would be wrong.
+			fmt.Printf("%s\n", m.color.Red(fmt.Sprintf("No messages on page %d (%d in total)", page, total)))
+		} else {
+			fmt.Printf("%s\n", m.color.Red("No Emails"))
+		}
 		return nil, nil
+	}
+
+	if total > len(messages) {
+		eraseSpinnerLine()
+		fmt.Printf("%s\n", m.color.Blue(fmt.Sprintf("Page %d shows %d of %d messages — use --page %d for the next ones", page, len(messages), total, page+1)))
 	}
 
 	return messages, nil
@@ -267,90 +455,21 @@ func (m *MailManager) ShowAccountDetails(accountID string) error {
 
 // DeleteAccountByID deletes specific account by ID
 func (m *MailManager) DeleteAccountByID(accountID string) error {
-	spinner := NewSpinner("deleting account...")
-	spinner.Start()
-	defer spinner.Stop()
-
-	if err := m.db.Read(); err != nil {
-		return fmt.Errorf("failed to read database: %w", err)
-	}
-
-	account := m.db.GetAccount(accountID)
-	if account == nil {
-		return fmt.Errorf("account with ID %s not found", accountID)
-	}
-
-	if err := m.deleteAccountAPI(account.ID, account.Token.Token); err != nil {
-		return fmt.Errorf("failed to delete account: %w", err)
-	}
-
-	if err := m.db.DeleteAccount(accountID); err != nil {
-		return fmt.Errorf("failed to delete account data: %w", err)
-	}
-
-	if err := m.db.Write(); err != nil {
-		return fmt.Errorf("failed to save database: %w", err)
-	}
-
-	fmt.Printf("%s\n", m.color.Blue("Account deleted"))
-	return nil
+	return m.deleteAccount(accountID)
 }
 
-// FetchMessages fetches email messages for an interactively selected account
-// when --id is not given.
-func (m *MailManager) FetchMessages() ([]Message, error) {
-	if err := m.db.Read(); err != nil {
-		return nil, fmt.Errorf("failed to read database: %w", err)
-	}
-
-	accounts := m.db.GetData()
-	if len(accounts) == 0 {
-		fmt.Printf("%s\n", m.color.Red("No accounts found"))
-		return nil, nil
-	}
-
-	// Ask which account to use. Taking the first value a map iteration yields
-	// is taking one at random, which used to send the request to an arbitrary
-	// account. Selection runs before the spinner starts so the prompt is not
-	// overwritten by the animation.
-	account, err := SelectAccount(accounts)
-	if err != nil {
-		return nil, err
-	}
-
-	spinner := NewSpinner("fetching...")
-	spinner.Start()
-	defer spinner.Stop()
-
-	messages, err := m.fetchMessagesAPI(account.Token.Token)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch messages: %w", err)
-	}
-
-	if len(messages) == 0 {
-		// \033[K erases the spinner's line rather than colouring anything, so it
-		// is not gated by NO_COLOR. See colorEnabled.
-		fmt.Printf("\r\033[K%s\n", m.color.Red("No Emails"))
-		return nil, nil
-	}
-
-	return messages, nil
-}
-
-// DeleteAccount deletes the first account (backward compatibility)
+// DeleteAccount deletes an interactively selected account when --id is not
+// given. Nothing to delete is a failed operation, not a success: it returns
+// an error so the CLI exits 1, unlike the query paths that may legitimately
+// find nothing.
 func (m *MailManager) DeleteAccount() error {
-	if err := m.db.Read(); err != nil {
-		return fmt.Errorf("failed to read database: %w", err)
-	}
+	return m.deleteAccount("")
+}
 
-	accounts := m.db.GetData()
-	if len(accounts) == 0 {
-		fmt.Printf("%s\n", m.color.Red("No accounts found"))
-		return nil
-	}
-
-	// Use interactive selection like SelectAccount
-	account, err := SelectAccount(accounts)
+func (m *MailManager) deleteAccount(accountID string) error {
+	// Resolution runs before the spinner so an interactive prompt is not
+	// overwritten by the animation.
+	key, account, err := m.resolveAccount(accountID)
 	if err != nil {
 		return err
 	}
@@ -359,20 +478,13 @@ func (m *MailManager) DeleteAccount() error {
 	spinner.Start()
 	defer spinner.Stop()
 
-	// Find the account ID from the map
-	var accountID string
-	for id, acc := range accounts {
-		if acc == account {
-			accountID = id
-			break
-		}
-	}
-
-	if err := m.deleteAccountAPI(account.ID, account.Token.Token); err != nil {
+	if err := m.deleteAccountAPI(account); err != nil {
 		return fmt.Errorf("failed to delete account: %w", err)
 	}
 
-	if err := m.db.DeleteAccount(accountID); err != nil {
+	// key, not account.ID: the store addresses entries by their map key, and
+	// a hand-edited file can hold a record whose id field disagrees with it.
+	if err := m.db.DeleteAccount(key); err != nil {
 		return fmt.Errorf("failed to delete account data: %w", err)
 	}
 
@@ -384,21 +496,19 @@ func (m *MailManager) DeleteAccount() error {
 	return nil
 }
 
-// OpenEmail opens a specified email for an interactively selected account when
-// --id is not given.
-func (m *MailManager) OpenEmail(emailIndex int) error {
-	if err := m.db.Read(); err != nil {
-		return fmt.Errorf("failed to read database: %w", err)
-	}
+// OpenEmail opens one message of an interactively selected account when --id
+// is not given, counting within the given page.
+func (m *MailManager) OpenEmail(emailIndex, page int) error {
+	return m.openEmail("", emailIndex, page)
+}
 
-	accounts := m.db.GetData()
-	if len(accounts) == 0 {
-		return fmt.Errorf("no accounts found")
-	}
+// OpenEmailByAccountID opens specified email for specific account
+func (m *MailManager) OpenEmailByAccountID(accountID string, emailIndex, page int) error {
+	return m.openEmail(accountID, emailIndex, page)
+}
 
-	// Same reasoning as FetchMessages: without --id the account must be chosen
-	// deliberately, not taken from a random map iteration.
-	account, err := SelectAccount(accounts)
+func (m *MailManager) openEmail(accountID string, emailIndex, page int) error {
+	_, account, err := m.resolveAccount(accountID)
 	if err != nil {
 		return err
 	}
@@ -407,67 +517,32 @@ func (m *MailManager) OpenEmail(emailIndex int) error {
 	spinner.Start()
 	defer spinner.Stop()
 
-	messages, err := m.fetchMessagesAPI(account.Token.Token)
+	messages, total, err := m.fetchMessagesAPI(account, page)
 	if err != nil {
 		return fmt.Errorf("failed to fetch messages: %w", err)
 	}
 
-	if len(messages) == 0 || emailIndex < 1 || emailIndex > len(messages) {
-		return fmt.Errorf("invalid email index")
+	if emailIndex < 1 || emailIndex > len(messages) {
+		switch {
+		case len(messages) == 0 && total > 0:
+			// The page came back empty while the account has mail, so the
+			// page number is past the end. Items per page are unknown when a
+			// page is empty, so point at the first page.
+			return fmt.Errorf("email number %d not found: page %d is empty but the account has %d messages — try --page 1",
+				emailIndex, page, total)
+		case total > len(messages):
+			// A number above this page's count most likely means the same
+			// position on a later page; pages hold len(messages) items.
+			return fmt.Errorf("email number %d not found on page %d (%d messages there, %d in total) — try --page %d",
+				emailIndex, page, len(messages), total, (emailIndex-1)/len(messages)+1)
+		default:
+			return fmt.Errorf("email number %d not found on page %d (%d messages there)",
+				emailIndex, page, len(messages))
+		}
 	}
 
 	mailToOpen := messages[emailIndex-1]
-	emailDetail, err := m.getEmailDetailAPI(mailToOpen.ID, account.Token.Token)
-	if err != nil {
-		return fmt.Errorf("failed to get email detail: %w", err)
-	}
-
-	if len(emailDetail.HTML) == 0 {
-		fmt.Printf("%s\n", m.color.Red("No HTML content found"))
-		return nil
-	}
-
-	// Write HTML file. Every render gets a fresh 0600 file in the user cache
-	// directory; see writeEmailHTML for why it is not deleted afterwards.
-	emailFilePath, err := writeEmailHTML(emailDetail.HTML[0])
-	if err != nil {
-		return fmt.Errorf("failed to write email file: %w", err)
-	}
-
-	// Open file in browser
-	if err := openInBrowser(emailFilePath); err != nil {
-		return fmt.Errorf("failed to open email in browser: %w", err)
-	}
-
-	return nil
-}
-
-// OpenEmailByAccountID opens specified email for specific account
-func (m *MailManager) OpenEmailByAccountID(accountID string, emailIndex int) error {
-	if err := m.db.Read(); err != nil {
-		return fmt.Errorf("failed to read database: %w", err)
-	}
-
-	account := m.db.GetAccount(accountID)
-	if account == nil {
-		return fmt.Errorf("account with ID %s not found", accountID)
-	}
-
-	spinner := NewSpinner("opening...")
-	spinner.Start()
-	defer spinner.Stop()
-
-	messages, err := m.fetchMessagesAPI(account.Token.Token)
-	if err != nil {
-		return fmt.Errorf("failed to fetch messages: %w", err)
-	}
-
-	if len(messages) == 0 || emailIndex < 1 || emailIndex > len(messages) {
-		return fmt.Errorf("invalid email index")
-	}
-
-	mailToOpen := messages[emailIndex-1]
-	emailDetail, err := m.getEmailDetailAPI(mailToOpen.ID, account.Token.Token)
+	emailDetail, err := m.getEmailDetailAPI(mailToOpen.ID, account)
 	if err != nil {
 		return fmt.Errorf("failed to get email detail: %w", err)
 	}
@@ -494,7 +569,9 @@ func (m *MailManager) OpenEmailByAccountID(accountID string, emailIndex int) err
 
 // getDomain gets available domain
 func (m *MailManager) getDomain() (string, error) {
-	resp, err := m.client.Get("https://api.mail.tm/domains?page=1")
+	resp, err := m.doWithTransientRetry(func() (*http.Request, error) {
+		return http.NewRequest(http.MethodGet, m.apiBase()+"/domains?page=1", nil)
+	})
 	if err != nil {
 		return "", err
 	}
@@ -528,7 +605,16 @@ func (m *MailManager) createAccountAPI(email, password string) (string, error) {
 		return "", err
 	}
 
-	resp, err := m.client.Post("https://api.mail.tm/accounts", "application/json", bytes.NewBuffer(jsonData))
+	// A new body reader per attempt: the previous attempt consumed the
+	// buffer, and retrying with an exhausted one would send an empty body.
+	resp, err := m.doWithTransientRetry(func() (*http.Request, error) {
+		req, err := http.NewRequest(http.MethodPost, m.apiBase()+"/accounts", bytes.NewBuffer(jsonData))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return "", err
 	}
@@ -564,7 +650,14 @@ func (m *MailManager) getToken(email, password string) (string, error) {
 		return "", err
 	}
 
-	resp, err := m.client.Post("https://api.mail.tm/token", "application/json", bytes.NewBuffer(jsonData))
+	resp, err := m.doWithTransientRetry(func() (*http.Request, error) {
+		req, err := http.NewRequest(http.MethodPost, m.apiBase()+"/token", bytes.NewBuffer(jsonData))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return "", err
 	}
@@ -588,43 +681,37 @@ func (m *MailManager) getToken(email, password string) (string, error) {
 	return result.Token, nil
 }
 
-// fetchMessagesAPI fetches email messages API
-func (m *MailManager) fetchMessagesAPI(token string) ([]Message, error) {
-	req, err := http.NewRequest("GET", "https://api.mail.tm/messages", nil)
-	if err != nil {
-		return nil, err
+// fetchMessagesAPI fetches one page of the account's messages. It returns the
+// messages on that page and the total across all pages (hydra:totalItems), so
+// callers can tell "this page is empty" from "the account is empty".
+func (m *MailManager) fetchMessagesAPI(account *Account, page int) ([]Message, int, error) {
+	if page < 1 {
+		page = 1
 	}
 
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := m.client.Do(req)
+	url := fmt.Sprintf("%s/messages?page=%d", m.apiBase(), page)
+	resp, err := m.authorizedRequest(http.MethodGet, url, account)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, buildAPIStatusError("fetch messages", resp)
+		return nil, 0, buildAPIStatusError("fetch messages", resp)
 	}
 
 	var msgResp MessageResponse
 	if err := json.NewDecoder(resp.Body).Decode(&msgResp); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
-	return msgResp.HydraMember, nil
+	return msgResp.HydraMember, msgResp.TotalItems, nil
 }
 
 // deleteAccountAPI deletes account API
-func (m *MailManager) deleteAccountAPI(accountID, token string) error {
-	req, err := http.NewRequest("DELETE", fmt.Sprintf("https://api.mail.tm/accounts/%s", accountID), nil)
-	if err != nil {
-		return err
-	}
-
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := m.client.Do(req)
+func (m *MailManager) deleteAccountAPI(account *Account) error {
+	url := fmt.Sprintf("%s/accounts/%s", m.apiBase(), account.ID)
+	resp, err := m.authorizedRequest(http.MethodDelete, url, account)
 	if err != nil {
 		return err
 	}
@@ -637,43 +724,10 @@ func (m *MailManager) deleteAccountAPI(accountID, token string) error {
 	return nil
 }
 
-// getAccountDetailsAPI gets account details API
-func (m *MailManager) getAccountDetailsAPI(accountID, token string) (map[string]interface{}, error) {
-	req, err := http.NewRequest("GET", fmt.Sprintf("https://api.mail.tm/accounts/%s", accountID), nil)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, buildAPIStatusError("get account details", resp)
-	}
-
-	var result map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, err
-	}
-
-	return result, nil
-}
-
 // getEmailDetailAPI gets email detail API
-func (m *MailManager) getEmailDetailAPI(messageID, token string) (*EmailDetail, error) {
-	req, err := http.NewRequest("GET", fmt.Sprintf("https://api.mail.tm/messages/%s", messageID), nil)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := m.client.Do(req)
+func (m *MailManager) getEmailDetailAPI(messageID string, account *Account) (*EmailDetail, error) {
+	url := fmt.Sprintf("%s/messages/%s", m.apiBase(), messageID)
+	resp, err := m.authorizedRequest(http.MethodGet, url, account)
 	if err != nil {
 		return nil, err
 	}
@@ -791,23 +845,30 @@ func cleanStaleEmailHTML(dir string) {
 	}
 }
 
+// browserLaunch returns the command and arguments that open filePath with the
+// user's default browser on the given GOOS. It is pure — the OS is a
+// parameter, not runtime.GOOS — so the Windows quoting case is testable from
+// any platform.
+func browserLaunch(goos, filePath string) (string, []string) {
+	switch goos {
+	case "windows":
+		// cmd /c start treats its first *quoted* argument as a window title.
+		// Go quotes any argument containing spaces when building the command
+		// line, so a path under a profile like C:\Users\ms ain\... would be
+		// consumed as the title and the browser would never open. The empty
+		// string occupies the title slot so the path is always taken as the
+		// document to open.
+		return "cmd", []string{"/c", "start", "", filePath}
+	case "darwin":
+		return "open", []string{filePath}
+	default: // "linux", "freebsd", "openbsd", "netbsd"
+		return "xdg-open", []string{filePath}
+	}
+}
+
 // openInBrowser opens file in browser
 func openInBrowser(filePath string) error {
-	var cmd string
-	var args []string
-
-	switch runtime.GOOS {
-	case "windows":
-		cmd = "cmd"
-		args = []string{"/c", "start", filePath}
-	case "darwin":
-		cmd = "open"
-		args = []string{filePath}
-	default: // "linux", "freebsd", "openbsd", "netbsd"
-		cmd = "xdg-open"
-		args = []string{filePath}
-	}
-
+	cmd, args := browserLaunch(runtime.GOOS, filePath)
 	return exec.Command(cmd, args...).Start()
 }
 

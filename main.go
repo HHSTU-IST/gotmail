@@ -5,10 +5,16 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/ivaquero/gotmail/utils"
 )
+
+// accountIDPattern is compiled at package load: validateAccountID runs on
+// every --id invocation, and regexp.MatchString would reparse the expression
+// each time.
+var accountIDPattern = regexp.MustCompile("^[a-zA-Z0-9]+$")
 
 // validateAccountID validates account ID format
 func validateAccountID(accountID string) error {
@@ -19,12 +25,7 @@ func validateAccountID(accountID string) error {
 	if len(accountID) < 10 || len(accountID) > 50 {
 		return fmt.Errorf("account ID length must be between 10 and 50 characters")
 	}
-	// Simple alphanumeric validation
-	matched, err := regexp.MatchString("^[a-zA-Z0-9]+$", accountID)
-	if err != nil {
-		return fmt.Errorf("failed to validate account ID format: %w", err)
-	}
-	if !matched {
+	if !accountIDPattern.MatchString(accountID) {
 		return fmt.Errorf("account ID can only contain letters and numbers")
 	}
 	return nil
@@ -35,57 +36,123 @@ func validateExportPath(path string) error {
 	if path == "" {
 		return fmt.Errorf("export path cannot be empty")
 	}
-	// Check if path is absolute or relative
-	if filepath.IsAbs(path) {
-		// For absolute paths, check if parent directory exists
-		parent := filepath.Dir(path)
-		if _, err := os.Stat(parent); err != nil {
-			return fmt.Errorf("parent directory does not exist: %s", parent)
-		}
+	// The final component may be created by the export itself, but its
+	// parent has to exist — relative paths included. Checking only absolute
+	// paths let a mistyped ./out/deep/dir reach MkdirAll, which then silently
+	// created the whole typo tree instead of flagging the mistake.
+	parent := filepath.Dir(path)
+	if _, err := os.Stat(parent); err != nil {
+		return fmt.Errorf("parent directory does not exist: %s", parent)
 	}
 	return nil
 }
 
-// splitArgs separates the --id/-id flag from positional arguments.
+// dataPathEnv names the override for the account store location.
+const dataPathEnv = "GOTMAIL_DATA"
+
+// resolveDataPath returns the account store path: GOTMAIL_DATA when set and
+// non-empty, otherwise ~/.gotmail.json. The override exists for self-hosted
+// setups and for tests — the black-box suite previously faked HOME and
+// USERPROFILE to reach the same thing. An explicitly empty value is ignored
+// rather than treated as a bad path: setting GOTMAIL_DATA="" reads as "no
+// preference", the same way the flag layer treats an absent flag.
+func resolveDataPath() (string, error) {
+	if p := os.Getenv(dataPathEnv); p != "" {
+		return p, nil
+	}
+
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("failed to get home directory: %w", err)
+	}
+	return filepath.Join(homeDir, ".gotmail.json"), nil
+}
+
+// splitArgs separates the --id and --page flags from positional arguments.
 //
 // The flag package stops parsing as soon as it meets the first non-flag
 // argument, so `gotmail open 3 --id abc123` silently dropped --id and acted on
-// the wrong account. Pulling the flag out up front makes its position
+// the wrong account. Pulling the flags out up front makes their position
 // irrelevant. Unknown flags are still rejected.
-func splitArgs(args []string) (positional []string, accountID string, err error) {
+func splitArgs(args []string) (positional []string, accountID string, page int, err error) {
+	// Pages are 1-based, matching mail.tm's ?page= query.
+	page = 1
+	// Repetition is refused rather than resolved by "last wins": two values
+	// for one flag mean the user's intent is ambiguous, and silently
+	// favouring one hides the mistake.
+	seenID, seenPage := false, false
 	for i := 0; i < len(args); i++ {
 		switch arg := args[i]; {
 		case arg == "--":
 			// "--" ends flag parsing: everything after it is positional, which
 			// is how the flag package this replaced behaved.
 			positional = append(positional, args[i+1:]...)
-			return positional, accountID, nil
+			return positional, accountID, page, nil
 		case arg == "--id" || arg == "-id":
+			if seenID {
+				return nil, "", 1, fmt.Errorf("flag %s provided more than once", arg)
+			}
+			seenID = true
 			if i+1 >= len(args) {
-				return nil, "", fmt.Errorf("flag needs an argument: %s", arg)
+				return nil, "", 1, fmt.Errorf("flag needs an argument: %s", arg)
 			}
 			if args[i+1] == "" {
-				return nil, "", fmt.Errorf("flag needs a non-empty argument: %s", arg)
+				return nil, "", 1, fmt.Errorf("flag needs a non-empty argument: %s", arg)
 			}
 			accountID = args[i+1]
 			i++
-		case strings.HasPrefix(arg, "--id="):
-			accountID = strings.TrimPrefix(arg, "--id=")
-			if accountID == "" {
-				return nil, "", fmt.Errorf("flag needs a non-empty argument: --id")
+		case strings.HasPrefix(arg, "--id="), strings.HasPrefix(arg, "-id="):
+			if seenID {
+				return nil, "", 1, fmt.Errorf("flag --id provided more than once")
 			}
-		case strings.HasPrefix(arg, "-id="):
-			accountID = strings.TrimPrefix(arg, "-id=")
-			if accountID == "" {
-				return nil, "", fmt.Errorf("flag needs a non-empty argument: -id")
+			seenID = true
+			value := strings.SplitN(arg, "=", 2)[1]
+			if value == "" {
+				return nil, "", 1, fmt.Errorf("flag needs a non-empty argument: %s", strings.SplitN(arg, "=", 2)[0])
 			}
+			accountID = value
+		case arg == "--page" || arg == "-page":
+			if seenPage {
+				return nil, "", 1, fmt.Errorf("flag %s provided more than once", arg)
+			}
+			seenPage = true
+			if i+1 >= len(args) {
+				return nil, "", 1, fmt.Errorf("flag needs an argument: %s", arg)
+			}
+			p, perr := parsePageFlag(args[i+1])
+			if perr != nil {
+				return nil, "", 1, perr
+			}
+			page = p
+			i++
+		case strings.HasPrefix(arg, "--page="), strings.HasPrefix(arg, "-page="):
+			if seenPage {
+				return nil, "", 1, fmt.Errorf("flag --page provided more than once")
+			}
+			seenPage = true
+			p, perr := parsePageFlag(strings.SplitN(arg, "=", 2)[1])
+			if perr != nil {
+				return nil, "", 1, perr
+			}
+			page = p
 		case len(arg) > 1 && arg[0] == '-':
-			return nil, "", fmt.Errorf("flag provided but not defined: %s", arg)
+			return nil, "", 1, fmt.Errorf("flag provided but not defined: %s", arg)
 		default:
 			positional = append(positional, arg)
 		}
 	}
-	return positional, accountID, nil
+	return positional, accountID, page, nil
+}
+
+// parsePageFlag interprets a --page value. The number goes straight into the
+// API's ?page= query, where only positive integers mean anything, so anything
+// else is a usage error caught before any request leaves the process.
+func parsePageFlag(value string) (int, error) {
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("flag --page requires a positive integer, got %q", value)
+	}
+	return n, nil
 }
 
 func main() {
@@ -95,15 +162,12 @@ func main() {
 // run executes a single gotmail invocation and returns the process exit code:
 // 0 on success, 1 on runtime failure, 2 on usage error.
 func run(args []string) int {
-	// Get user home directory
-	homeDir, err := os.UserHomeDir()
+	// Account store location: GOTMAIL_DATA when set, ~/.gotmail.json otherwise.
+	dataPath, err := resolveDataPath()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: Failed to get home directory: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 1
 	}
-
-	// Set data file path to ~/.gotmail.json
-	dataPath := filepath.Join(homeDir, ".gotmail.json")
 
 	// Create mail manager
 	mailManager := utils.NewMailManager(dataPath)
@@ -117,9 +181,9 @@ func run(args []string) int {
 
 	command := args[0]
 
-	// Extract --id before dispatching, so it is honoured no matter where it
-	// sits relative to positional arguments.
-	positional, accountID, err := splitArgs(args[1:])
+	// Extract --id and --page before dispatching, so they are honoured no
+	// matter where they sit relative to positional arguments.
+	positional, accountID, page, err := splitArgs(args[1:])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error parsing flags: %v\n", err)
 		utils.ShowHelp()
@@ -152,9 +216,9 @@ func run(args []string) int {
 				fmt.Fprintf(os.Stderr, "Invalid account ID: %v\n", err)
 				return 2
 			}
-			messages, err = mailManager.FetchMessagesByAccountID(accountID)
+			messages, err = mailManager.FetchMessagesByAccountID(accountID, page)
 		} else {
-			messages, err = mailManager.FetchMessages()
+			messages, err = mailManager.FetchMessages(page)
 		}
 
 		if err != nil {
@@ -165,7 +229,10 @@ func run(args []string) int {
 			if len(messages) == 0 {
 				fmt.Println("No messages found")
 			} else {
-				fmt.Printf("Found %d message(s):\n", len(messages))
+				// The numbers printed here are the numbers `open` consumes,
+				// and both count within one page — naming the page keeps the
+				// pairing honest once an inbox has more than one page.
+				fmt.Printf("Found %d message(s) on page %d:\n", len(messages), page)
 				for i, msg := range messages {
 					fmt.Printf("  %d. ID: %s, From: %s\n", i+1, msg.ID, msg.From)
 				}
@@ -219,14 +286,16 @@ func run(args []string) int {
 	case "open":
 		if len(positional) < 1 {
 			fmt.Fprintf(os.Stderr, "Please provide email number to open\n")
-			fmt.Fprintf(os.Stderr, "💡 Usage: gotmail open <email-number> [--id <account-id>]\n")
+			fmt.Fprintf(os.Stderr, "💡 Usage: gotmail open <email-number> [--id <account-id>] [--page <n>]\n")
 			return 2
 		}
 
-		var emailNum int
-		if _, err := fmt.Sscanf(positional[0], "%d", &emailNum); err != nil {
-			fmt.Fprintf(os.Stderr, "Invalid email number: %v\n", err)
-			fmt.Fprintf(os.Stderr, "💡 Usage: gotmail open <email-number> [--id <account-id>]\n")
+		// strconv, not Sscanf: "%d" would happily parse 3 out of "3abc" and
+		// discard the rest, accepting input the user certainly did not mean.
+		emailNum, err := strconv.Atoi(positional[0])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Invalid email number: %q is not an integer\n", positional[0])
+			fmt.Fprintf(os.Stderr, "💡 Usage: gotmail open <email-number> [--id <account-id>] [--page <n>]\n")
 			return 2
 		}
 
@@ -236,12 +305,12 @@ func run(args []string) int {
 				fmt.Fprintf(os.Stderr, "Invalid account ID: %v\n", err)
 				return 2
 			}
-			if err := mailManager.OpenEmailByAccountID(accountID, emailNum); err != nil {
+			if err := mailManager.OpenEmailByAccountID(accountID, emailNum, page); err != nil {
 				fmt.Fprintf(os.Stderr, "Error opening email: %v\n", err)
 				return 1
 			}
 		} else {
-			if err := mailManager.OpenEmail(emailNum); err != nil {
+			if err := mailManager.OpenEmail(emailNum, page); err != nil {
 				fmt.Fprintf(os.Stderr, "Error opening email: %v\n", err)
 				return 1
 			}
@@ -255,6 +324,16 @@ func run(args []string) int {
 			return 2
 		}
 		exportFolder := positional[0]
+		// Validate the path for both branches. The --id path used to skip
+		// this and fail later inside the export as a runtime error; an
+		// unusable argument is a usage error either way.
+		if err := validateExportPath(exportFolder); err != nil {
+			fmt.Fprintf(os.Stderr, "Invalid export path: %v\n", err)
+			// 2, not 1: an unusable argument is a usage error, the same as
+			// the empty-folder case a few lines above and as the account ID
+			// check. 1 is reserved for failures that come from doing the work.
+			return 2
+		}
 		if hasAccountID {
 			// Validate account ID format
 			if err := validateAccountID(accountID); err != nil {
@@ -266,15 +345,6 @@ func run(args []string) int {
 				return 1
 			}
 		} else {
-			// Validate export path
-			if err := validateExportPath(exportFolder); err != nil {
-				fmt.Fprintf(os.Stderr, "Invalid export path: %v\n", err)
-				// 2, not 1: an unusable argument is a usage error, the same as
-				// the empty-folder case a few lines above and as the account ID
-				// check in the --id branch. 1 is reserved for failures that come
-				// from doing the work.
-				return 2
-			}
 			if err := mailManager.ExportAccount(exportFolder); err != nil {
 				fmt.Fprintf(os.Stderr, "Error exporting account: %v\n", err)
 				return 1

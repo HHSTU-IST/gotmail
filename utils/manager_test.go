@@ -94,7 +94,15 @@ func TestFetchMessagesAPIStatusError(t *testing.T) {
 		return jsonResponse(http.StatusUnauthorized, `{"hydra:description":"JWT Token not found"}`), nil
 	})
 
-	_, err := manager.fetchMessagesAPI("bad-token")
+	// Every call answers 401, including the /token refresh attempt, so the
+	// expired token survives the re-issue and the API's own explanation of
+	// the 401 still reaches the user.
+	account := &Account{
+		Address:  "x@example.com",
+		Password: "password",
+		Token:    TokenData{Token: "bad-token"},
+	}
+	_, _, err := manager.fetchMessagesAPI(account, 1)
 	if err == nil {
 		t.Fatal("expected error for unauthorized response")
 	}
